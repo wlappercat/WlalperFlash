@@ -1,498 +1,365 @@
+"""
+Wlap FlashTool shared ADB/Fastboot backend.
+Backward-compatible with legacy main.py function names.
+"""
+from __future__ import annotations
+
 import platform
-import os
+import re
+import shlex
 import shutil
-import getpass
-from Userdata import window_and_objects as winaobj
+import subprocess
+from pathlib import Path
+from typing import Iterable, Optional
 
-rootfs = os.getcwd()
+ROOT = Path(__file__).resolve().parent.parent
+LOG_DIR = ROOT / "infolog"
+PARTITIONS_DIR = ROOT / "partitions"
+LAST_OUTPUT = ""
 
-def init():
-	print('Initialization adb/fastboot module')
-	if os.path.isdir('infolog') == False:
-		os.mkdir('infolog')
-	else:
-		pass
 
-	if os.path.isdir('partitions') == False:
-		os.mkdir('partitions')
-	else:
-		pass
+def init() -> bool:
+    """Create runtime directories without deleting existing user data."""
+    for path in (
+        LOG_DIR, PARTITIONS_DIR, PARTITIONS_DIR / "system",
+        PARTITIONS_DIR / "recovery", PARTITIONS_DIR / "vbmeta",
+        ROOT / "music", ROOT / "update",
+    ):
+        path.mkdir(parents=True, exist_ok=True)
+    return True
 
-	if os.path.isdir('music') == False:
-		os.mkdir('music')
-	else:
-		pass
 
-	if os.path.isdir('partitions/system') == False:
-		os.mkdir('partitions/system')
-	else:
-		pass
+def _tool_path(tool: str) -> str:
+    if tool not in {"adb", "fastboot"}:
+        raise ValueError(f"Unsupported Android tool: {tool}")
+    candidates = []
+    if platform.system() == "Windows":
+        candidates += [
+            ROOT / "platform-tools-windows" / "platform-tools" / f"{tool}.exe",
+            ROOT / "platform-tools" / f"{tool}.exe",
+        ]
+    else:
+        candidates += [
+            ROOT / "platform-tools" / tool,
+            ROOT / "platform-tools-linux" / tool,
+        ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which(tool)
+    if found:
+        return found
+    raise FileNotFoundError(
+        f"{tool} not found. Install Android SDK Platform-Tools or add it to PATH."
+    )
 
-	if os.path.isdir('partitions/recovery') == False:
-		os.mkdir('partitions/recovery')
-	else:
-		pass
-	
-	if os.path.isdir('partitions/vbmeta') == False:
-		os.mkdir('partitions/vbmeta')
-	else:
-		pass
 
-	if platform.system() == 'Linux':
-		if os.path.isfile(f'/home/{getpass.getuser()}/.fonts/{winaobj.FONT[4:]}') == False:
-			shutil.copyfile(winaobj.FONT, f'/home/{getpass.getuser()}/.fonts/{winaobj.FONT[4:]}')
-		else:
-			pass
+def _write_log(name: str, content: str) -> None:
+    init()
+    (LOG_DIR / name).write_text(content or "", encoding="utf-8")
 
-	if os.path.isdir('update') == False:
-		os.mkdir('update')
-	else:
-		pass
 
-	try:
-		for file in os.listdir('infolog'):
-			os.remove(file)
-	except:
-		pass
+def run_process(
+    tool: str,
+    arguments: Iterable[str] = (),
+    *,
+    timeout: Optional[float] = 120,
+    cwd: Optional[str | Path] = None,
+) -> subprocess.CompletedProcess:
+    """Run a tool without a shell; stdout and stderr are captured together."""
+    global LAST_OUTPUT
+    command = [_tool_path(tool), *[str(arg) for arg in arguments]]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=str(cwd) if cwd else None,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        LAST_OUTPUT = "\n".join(
+            part for part in (result.stdout, result.stderr) if part
+        ).strip()
+    except subprocess.TimeoutExpired as exc:
+        LAST_OUTPUT = f"Command timed out after {timeout}s."
+        raise
+    except OSError as exc:
+        LAST_OUTPUT = str(exc)
+        raise
+    _write_log("last_command.txt", LAST_OUTPUT)
+    return result
 
-	print('Initialization module is OK')
-	return True
+
+def _parse_adb_devices(output: str) -> list[dict]:
+    devices = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("list of devices"):
+            continue
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] in {
+            "device", "unauthorized", "offline", "recovery", "sideload"
+        }:
+            devices.append({
+                "serial": fields[0], "state": fields[1], "mode": "adb"
+            })
+    return devices
+
+
+def _parse_fastboot_devices(output: str) -> list[dict]:
+    devices = []
+    for line in output.splitlines():
+        fields = line.split()
+        if fields:
+            devices.append({
+                "serial": fields[0],
+                "state": fields[1] if len(fields) > 1 else "fastboot",
+                "mode": "fastboot",
+            })
+    return devices
+
+
+def list_devices() -> list[dict]:
+    """Return every detected device from ADB and Fastboot."""
+    found = []
+    for tool, parser in (
+        ("adb", _parse_adb_devices),
+        ("fastboot", _parse_fastboot_devices),
+    ):
+        try:
+            result = run_process(tool, ["devices"], timeout=15)
+            if result.returncode == 0:
+                found.extend(parser(result.stdout + "\n" + result.stderr))
+        except (FileNotFoundError, OSError, subprocess.SubprocessError):
+            continue
+    return found
+
 
 def get_devices_adb():
+    """Legacy API: first ADB serial, None if absent, False on tool error."""
+    try:
+        result = run_process("adb", ["devices"], timeout=15)
+        if result.returncode:
+            return False
+        devices = _parse_adb_devices(result.stdout)
+        return devices[0]["serial"] if devices else None
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return False
 
-	try:
-		os.remove('infolog/device.txt')
-	except:
-		pass
 
-	command = ''
-
-	if platform.system() == 'Linux':
-		command = os.system('adb devices > infolog/devices.txt')
-	elif platform.system() == 'Windows':
-		command = os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\adb devices > infolog\devices.txt ')
-
-	if command != 0:
-		print(f'Error receiving devices')
-		return False
-
-	device_txt = open('infolog/devices.txt', 'r+').read()
-	result = device_txt.split('\n')
-
-	devices = result[1:]
-	devices = [devices.replace('\tdevice', '') for devices in devices]
-
-	if devices[0] == '':
-		return None
-	else:
-		return devices[0][0:16]
-		
 def get_devices_fastboot():
+    """Legacy API: first Fastboot serial, None if absent, False on tool error."""
+    try:
+        result = run_process("fastboot", ["devices"], timeout=15)
+        if result.returncode:
+            return False
+        devices = _parse_fastboot_devices(result.stdout)
+        return devices[0]["serial"] if devices else None
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return False
 
-	try:
-		os.remove('infolog/devices.txt')
-	except:
-		pass
 
-	command = ''
+def execute_terminal_command(command_line: str) -> tuple[int, str]:
+    """
+    Terminal entry point. Accepts adb/fastboot only.
+    Auto-selects a sole connected device; with multiple devices, require -s.
+    """
+    try:
+        parts = shlex.split(command_line, posix=(platform.system() != "Windows"))
+        if not parts:
+            return 0, ""
+        tool = Path(parts[0]).name.lower()
+        if tool.endswith(".exe"):
+            tool = tool[:-4]
+        if tool not in {"adb", "fastboot"}:
+            return 2, "Only adb and fastboot commands are accepted."
 
-	if platform.system() == 'Linux':
-		command = os.system('fastboot devices > infolog/devices.txt')
-	elif platform.system() == 'Windows':
-		command = os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot devices > infolog\\devices.txt')
+        args = parts[1:]
+        explicit_target = any(flag in args for flag in ("-s", "-d", "-e"))
+        if args and args[0] != "devices" and not explicit_target:
+            available = [
+                item for item in list_devices()
+                if item["mode"] == tool and item["state"] in {"device", "fastboot"}
+            ]
+            if len(available) == 1:
+                args = ["-s", available[0]["serial"], *args]
+            elif len(available) > 1:
+                return 2, "Several devices found. Specify the target with -s SERIAL."
 
-	if command != 0:
-		print(f'Error receiving devices')
-		return False
+        result = run_process(tool, args, timeout=None)
+        output = "\n".join(
+            part for part in (result.stdout, result.stderr) if part
+        ).strip()
+        return result.returncode, output or f"Exit code: {result.returncode}"
+    except (ValueError, FileNotFoundError, OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
 
-	device_txt = open('infolog/devices.txt', 'r+').read()
-	devices = device_txt[0:16]
 
-	if devices == '':
-		return None
-	else:
-		return devices
-	
 def partitions_is_true(path, vendor_parti):
-	partioion_true = []
-	print(vendor_parti)
+    """Legacy helper: return image names that exist in <path>/images."""
+    image_dir = Path(path) / "images"
+    return [name for name in vendor_parti if (image_dir / name).is_file()]
 
-	for i in vendor_parti:
-		if os.path.isfile(f'{path}/images/{i}') == True:
-			partioion_true.append(i)
-		else:
-			continue
 
-	return partioion_true
+def _run_bool(tool: str, args: list[str], timeout=180, cwd=None) -> bool:
+    try:
+        return run_process(tool, args, timeout=timeout, cwd=cwd).returncode == 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
-def reboot_phone(system, into):
-    
-	if platform.system() == 'Linux':
-		try:
-			if into == 'system':
-				if os.system(f'adb kill-server') == 0:
-					if os.system(f'{system} reboot') == 0:
-						return True
-					else:
-						return False
-				else:
-					return False
-			else:
-				if os.system(f'{system} reboot {into}') == 0:
-					return True
-				else:
-					return False
-		except:
-			return False
-	elif platform.system() == 'Windows':
-		try:
-			if into == 'system':
-				
-				if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\{system} reboot') == 0:
-					return True
-				else:
-					return False
-			else:
-				if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\{system} reboot {into}') == 0:
-					return True
-				else:
-					return False
-		except:
-			return False
-	else:
-		return False
+
+def reboot_phone(system: str, into: str = "system") -> bool:
+    if system not in {"adb", "fastboot"}:
+        return False
+    args = ["reboot"] if into in {"", "system"} else ["reboot", into]
+    return _run_bool(system, args, timeout=30)
+
 
 def status_unlock():
+    try:
+        result = run_process("fastboot", ["getvar", "unlocked"], timeout=20)
+        text = (result.stdout + "\n" + result.stderr).lower()
+        match = re.search(r"unlocked\s*:\s*(yes|no|true|false)", text)
+        if not match:
+            return False
+        return "yes" if match.group(1) in {"yes", "true"} else "no"
+    except (OSError, subprocess.SubprocessError):
+        return False
 
-	try:
-		os.remove('infolog/unlock.txt')
-	except:
-		pass
 
-	command = ''
+def get_slot():
+    try:
+        result = run_process("fastboot", ["getvar", "current-slot"], timeout=20)
+        text = result.stdout + "\n" + result.stderr
+        match = re.search(r"current-slot\s*:\s*([ab])", text, re.I)
+        return match.group(1).lower() if match else False
+    except (OSError, subprocess.SubprocessError):
+        return False
 
-	if platform.system() == 'Linux':
-		command = os.system('fastboot getvar unlocked 2> infolog/unlock.txt')
-	elif platform.system() == 'Windows':
-		command = os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot getvar unlocked 2> infolog\\unlock.txt')
 
-	if command != 0:
-		print(f'Error receiving unlock')
-		return False
-	
-	unlock_txt = open('infolog/unlock.txt', 'r+').read()
-	unlock = unlock_txt.split('\n')[0][10:]
+def _flash(partition: str, image: str | Path, extra_args=()) -> bool:
+    image_path = Path(image).expanduser().resolve()
+    if not image_path.is_file() or not partition or any(c.isspace() for c in partition):
+        _write_log("partition.txt", "Invalid partition name or image path.")
+        return False
+    success = _run_bool(
+        "fastboot", [*extra_args, "flash", partition, str(image_path)], timeout=None
+    )
+    _write_log("partition.txt", LAST_OUTPUT)
+    return success
 
-	return unlock
 
 def flash_partition(partition, file):
+    return _flash(str(partition), file)
 
-	try:
-		shutil.copyfile(file, f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-	except:
-		return False
-
-	try:
-		os.remove('infolog/partition.txt')
-	except:
-		pass
-    
-	if platform.system() == 'Linux':
-		try:
-			if os.system(f'fastboot flash {partition} partitions/recovery/{os.path.basename(file)} 2> infolog/partition.txt') == 0:
-				os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-				return True
-			else:
-				os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-		except:
-			os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-	elif platform.system() == 'Windows':
-		try:
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot flash {partition} partitions\\recovery\\{os.path.basename(file)} 2> infolog\\partition.txt') == 0:
-				os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-				return True
-			else:
-				os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-		except:
-			os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
-	else:
-		os.remove(f'{os.getcwd()}/partitions/recovery/{os.path.basename(file)}')
 
 def flash_system(partition, file):
+    return _flash(str(partition), file)
 
-	try:
-		shutil.copyfile(file, f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-	except:
-		return False
-
-	try:
-		os.remove('infolog/partition.txt')
-	except:
-		pass
-    
-	if platform.system() == 'Linux':
-		try:
-			if os.system(f'fastboot flash {partition} partitions/system/{os.path.basename(file)} 2> infolog/partition.txt') == 0:
-				os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-				return True
-			else:
-				os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-		except:
-			os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-	elif platform.system() == 'Windows':
-		try:
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot flash {partition} partitions\\system\\{os.path.basename(file)} 2> infolog\\partition.txt') == 0:
-				os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-				return True
-			else:
-				os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-		except:
-			os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
-	else:
-		os.remove(f'{os.getcwd()}/partitions/system/{os.path.basename(file)}')
 
 def flash_vbmeta(partition, file):
+    # Standard fastboot only; no implicit OEM-specific commands.
+    return _flash(str(partition), file)
 
-	try:
-		shutil.copyfile(file, f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-	except:
-		return False
-
-	try:
-		os.remove('infolog/partition.txt')
-	except:
-		pass
-    
-	if platform.system() == 'Linux':
-		try:
-			if os.system('fastboot oem cdms') == 0:
-				print('OEM CDMS is worked')
-			else:
-				print('OEM CDMS is not worked')
-
-			if os.system(f'fastboot --disable-verity --disable-verification flash {partition} partitions/vbmeta/{os.path.basename(file)} 2> infolog/partition.txt') == 0:
-				os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-				return True
-			else:
-				os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-		except:
-			os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-	elif platform.system() == 'Windows':
-		try:
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot oem cdms') == 0:
-				print('OEM CDMS is worked')
-			else:
-				print('OEM CDMS is not worked')
-
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot --disable-verity --disable-verification flash {partition} partitions\\vbmeta\\{os.path.basename(file)} 2> infolog\\partition.txt') == 0:
-				os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-				return True
-			else:
-				os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-		except:
-			os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
-	else:
-		os.remove(f'{os.getcwd()}/partitions/vbmeta/{os.path.basename(file)}')
 
 def sideload(file):
+    package = Path(file).expanduser().resolve()
+    if not package.is_file() or package.suffix.lower() != ".zip":
+        _write_log("partition.txt", "Select an existing ZIP package.")
+        return False
+    success = _run_bool("adb", ["sideload", str(package)], timeout=None)
+    _write_log("partition.txt", LAST_OUTPUT)
+    return success
 
-	if platform.system() == 'Linux':
-		try:
-			if os.system(f'adb sideload {file} 2> infolog/partition.txt') == 0:
-				return True
-			else:
-				return False
-		except:
-			return False
-	elif platform.system() == 'Windows':
-		try:
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\adb sideload {file} 2> infolog/partition.txt') == 0:
-				return True
-			else:
-				return False
-		except:
-			return False
-		
-def get_slot():
-
-	try:
-		os.remove('infolog/slot.txt')
-	except:
-		pass
-
-	command = ''
-
-	if platform.system() == 'Linux':
-		command = os.system('fastboot getvar current-slot 2> infolog/slot.txt')
-	elif platform.system() == 'Windows':
-		command = os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot getvar current-slot 2> infolog\\slot.txt')
-
-	if command != 0:
-		print(f'Error receiving slot')
-		return False
-	
-	slot_txt = open('infolog/slot.txt', 'r+').read()
-	slot = slot_txt.split('\n')[0][14:]
-	
-	return slot
 
 def wipe_data():
+    """Destructive operation: erase user data, then reboot to recovery."""
+    if not _run_bool("fastboot", ["-w"], timeout=None):
+        _write_log("partition.txt", LAST_OUTPUT)
+        return False
+    success = _run_bool("fastboot", ["reboot", "recovery"], timeout=60)
+    _write_log("partition.txt", LAST_OUTPUT)
+    return success
 
-	if platform.system() == 'Linux':
-		try:
-			if os.system(f'fastboot -w 2> infolog/partition.txt') == 0:
-				if os.system(f'fastboot reboot recovery 2> infolog/partition.txt') == 0:
-					return True
-				else:
-					return False
-			else:
-				return False
-		except:
-			return False
-	elif platform.system() == 'Windows':
-		try:
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot -w  2> infolog/partition.txt') == 0:
-				if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot reboot recovery 2> infolog/partition.txt') == 0:
-					return True
-				else:
-					return False
-			else:
-				return False
-		except:
-			return False
-		
+
 def delete_product():
+    """Legacy product-partition helper retained for compatibility."""
+    slot = get_slot()
+    if slot not in {"a", "b"}:
+        return False
+    success = _run_bool(
+        "fastboot", ["delete-logical-partition", f"product_{slot}"], timeout=60
+    )
+    _write_log("partition.txt", LAST_OUTPUT)
+    return success
 
-	if platform.system() == 'Linux':
-		try:
-			if os.system(f'fastboot delete-logical-partition product_{get_slot()} 2> infolog/partition.txt') == 0:
-				return True
-			else:
-				return False
-		except:
-			return False
-	elif platform.system() == 'Windows':
-		try:
-			if os.system(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\fastboot delete-logical-partition product_{get_slot()} 2> infolog/partition.txt') == 0:
-				return True
-			else:
-				return False
-		except:
-			return False
-		
+
 def flash_all(firmware_path):
-	global rootfs
-	if platform.system() == 'Linux':
-		try:
-			
-			os.chdir(firmware_path)
-			if os.system(f'./flash_all.sh 2> {rootfs}/infolog/partition.txt') == 0:
-				os.chdir(rootfs)
-				return True
-			else:
-				os.chdir(rootfs)
-				return False
-		except:
-			os.chdir(rootfs)
-			return False
-	elif platform.system() == 'Windows':
-		print('Step 1 - verity fastboot files in firmware path')
+    """Run a firmware package's flash_all script in its own directory."""
+    folder = Path(firmware_path).expanduser().resolve()
+    if not folder.is_dir():
+        _write_log("partition.txt", "Firmware directory does not exist.")
+        return False
 
-		rootfs = os.getcwd()
-		for i in os.listdir(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\'):
-			if os.path.isfile(f'{firmware_path}/{i}') == True:
-				continue
-			else:
-				shutil.copyfile(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\{i}', fr'{firmware_path}\\{i}')
+    if platform.system() == "Windows":
+        script = folder / "flash_all.bat"
+        command = ["cmd", "/c", str(script)]
+    else:
+        script = folder / "flash_all.sh"
+        command = ["bash", str(script)]
 
-		print('Step 2 - flash all')
+    if not script.is_file():
+        _write_log("partition.txt", f"Missing script: {script.name}")
+        return False
 
-		try:
-			os.chdir(firmware_path)
-			if os.system(fr'flash_all 2> {rootfs}/infolog/partition.txt') == 0:
-				os.chdir(rootfs)
-				return True
-			else:
-				os.chdir(rootfs)
-				return False
-		except:
-			os.chdir(rootfs)
-			return False
+    try:
+        result = subprocess.run(
+            command, cwd=str(folder), text=True, encoding="utf-8",
+            errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=None, check=False,
+        )
+        _write_log("partition.txt", result.stdout)
+        return result.returncode == 0
+    except OSError as exc:
+        _write_log("partition.txt", str(exc))
+        return False
+
 
 def flash_partition_images(firmware_path, group):
-	global rootfs
-	if platform.system() == 'Linux':
-		try:
-			os.chdir(f'{firmware_path}/images/')
-			try:
-				os.remove(f'{rootfs}/infolog/partition.txt')
-			except:
-				pass
-			for i in group:
-				if len(i) == 9 or len(i) > 9: 
-					preloader_check = i[:9]
-					if preloader_check == 'preloader':
-						if os.system(f'fastboot flash preloader {i} 2>> {rootfs}/infolog/partition.txt') == 0:
-							continue
-						else:
-							os.chdir(rootfs)
-							return False
-					else:
-						if os.system(f'fastboot flash {i[:-4]} {i} 2>> {rootfs}/infolog/partition.txt') == 0:
-							continue
-						else:
-							os.chdir(rootfs)
-							return False
-				else:
-						if os.system(f'fastboot flash {i[:-4]} {i} 2>> {rootfs}/infolog/partition.txt') == 0:
-							continue
-						else:
-							os.chdir(rootfs)
-							return False
-			os.chdir(rootfs)
-		except:
-			os.chdir(rootfs)
-			return False
-	elif platform.system() == 'Windows':
-		print('Step 1 - verity fastboot files in firmware path')
+    """Flash only the explicitly selected image files."""
+    image_dir = Path(firmware_path).expanduser().resolve() / "images"
+    if not image_dir.is_dir():
+        _write_log("partition.txt", f"Images directory not found: {image_dir}")
+        return False
+    selected = list(dict.fromkeys(str(item) for item in group))
+    if not selected:
+        _write_log("partition.txt", "No partitions selected.")
+        return False
 
-		rootfs = os.getcwd()
-		for i in os.listdir(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\'):
-			if os.path.isfile(f'{firmware_path}/images{i}') == True:
-				continue
-			else:
-				shutil.copyfile(fr'{os.getcwd()}\\platform-tools-windows\\platform-tools\\{i}', fr'{firmware_path}\\images\\{i}')
+    logs = []
+    for filename in selected:
+        image = image_dir / filename
+        if not image.is_file():
+            logs.append(f"SKIP: missing image {filename}")
+            continue
+        partition = "preloader" if filename.startswith("preloader") else image.stem
+        try:
+            result = run_process(
+                "fastboot", ["flash", partition, str(image)], timeout=None
+            )
+            logs.append(f"$ fastboot flash {partition} {filename}")
+            logs.extend([result.stdout, result.stderr])
+            if result.returncode:
+                _write_log("partition.txt", "\n".join(filter(None, logs)))
+                return False
+        except (OSError, subprocess.SubprocessError) as exc:
+            logs.append(str(exc))
+            _write_log("partition.txt", "\n".join(filter(None, logs)))
+            return False
 
-		print('Step 2 - flash all')
-
-		try:
-			os.chdir(f'{firmware_path}/images/')
-			try:
-				os.remove(f'{rootfs}/infolog/partition.txt')
-			except:
-				pass
-			for i in group:
-				if len(i) == 9 or len(i) > 9: 
-					preloader_check = i[:9]
-					if preloader_check == 'preloader':
-						if os.system(f'fastboot flash preloader {i} 2>> {rootfs}/infolog/partition.txt') == 0:
-							continue
-						else:
-							os.chdir(rootfs)
-							return False
-					else:
-						if os.system(f'fastboot flash {i[:-4]} {i} 2>> {rootfs}/infolog/partition.txt') == 0:
-							continue
-						else:
-							os.chdir(rootfs)
-							return False
-				else:
-						if os.system(f'fastboot flash {i[:-4]} {i} 2>> {rootfs}/infolog/partition.txt') == 0:
-							continue
-						else:
-							os.chdir(rootfs)
-							return False
-			os.chdir(rootfs)
-		except:
-			os.chdir(rootfs)
-			return False
+    _write_log("partition.txt", "\n".join(filter(None, logs)))
+    return True
